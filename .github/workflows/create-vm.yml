@@ -5,7 +5,6 @@ on:
     - cron: "*/10 * * * *"
   workflow_dispatch:
 
-# Permiso para que el script pueda apagarse a sí mismo
 permissions:
   actions: write
 
@@ -13,11 +12,6 @@ env:
   COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
   IMAGE_ID: ${{ secrets.IMAGE_ID }}
   SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
-  OCI_CLI_REGION: "us-ashburn-1"
-  OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
-  OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
-  OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
-  OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
   SUPPRESS_LABEL_WARNING: "True"
 
 jobs:
@@ -25,7 +19,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Cache pip packages
-        id: cache-pip
         uses: actions/cache@v4
         with:
           path: ~/.local
@@ -35,13 +28,54 @@ jobs:
         run: echo "$HOME/.local/bin" >> $GITHUB_PATH
 
       - name: Setup OCI CLI
+        env:
+          OCI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_KEY: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_SSH: ${{ secrets.SSH_PUBLIC_KEY }}
         run: |
           pip install oci-cli
           mkdir -p ~/.oci
 
-          # Escribir llave y convertir a RSA si es PKCS#8
-          echo "${{ secrets.OCI_CLI_KEY_CONTENT }}" | tr -d '\r' > ~/.oci/oci_api_key.pem
-          chmod 600 ~/.oci/oci_api_key.pem
+          # Python escribe el config — strip() elimina cualquier newline oculto
+          python3 << 'PYEOF'
+          import os
+
+          user        = os.environ['OCI_USER'].strip()
+          tenancy     = os.environ['OCI_TENANCY'].strip()
+          fingerprint = os.environ['OCI_FINGERPRINT'].strip()
+          key         = os.environ['OCI_KEY'].strip()
+          ssh         = os.environ['OCI_SSH'].strip()
+
+          config = (
+              "[DEFAULT]\n"
+              f"user={user}\n"
+              f"tenancy={tenancy}\n"
+              f"fingerprint={fingerprint}\n"
+              "key_file=/home/runner/.oci/oci_api_key.pem\n"
+              "region=us-ashburn-1\n"
+          )
+
+          with open(os.path.expanduser('~/.oci/config'), 'w') as f:
+              f.write(config)
+
+          with open(os.path.expanduser('~/.oci/oci_api_key.pem'), 'w') as f:
+              f.write(key + '\n')
+
+          with open('/home/runner/my_ssh_key.pub', 'w') as f:
+              f.write(ssh + '\n')
+
+          # Verificación — muestra exactamente lo que se escribió
+          print("=== CONFIG (repr) ===")
+          print(repr(config))
+          print("=== PRIMERA LINEA LLAVE ===")
+          print(repr(key.split('\n')[0]))
+          PYEOF
+
+          chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+
+          # Convertir PKCS#8 → RSA si es necesario
           openssl rsa \
             -in ~/.oci/oci_api_key.pem \
             -out ~/.oci/oci_api_key_rsa.pem 2>/dev/null \
@@ -49,26 +83,8 @@ jobs:
             || echo "Ya en formato RSA"
           chmod 600 ~/.oci/oci_api_key.pem
 
-          # Limpiar posibles newlines en secrets (Solución al error del Fingerprint)
-          USER=$(echo "${{ secrets.OCI_CLI_USER }}" | tr -d '[:space:]')
-          TENANCY=$(echo "${{ secrets.OCI_CLI_TENANCY }}" | tr -d '[:space:]')
-          FINGERPRINT=$(echo "${{ secrets.OCI_CLI_FINGERPRINT }}" | tr -d '[:space:]')
-
-          cat > ~/.oci/config << EOF
-          [DEFAULT]
-          user=${USER}
-          tenancy=${TENANCY}
-          fingerprint=${FINGERPRINT}
-          key_file=/home/runner/.oci/oci_api_key.pem
-          region=us-ashburn-1
-          EOF
-          chmod 600 ~/.oci/config
-
-          echo "--- Verificación ---"
+          echo "--- Llave tipo ---"
           head -1 ~/.oci/oci_api_key.pem
-          cat ~/.oci/config
-
-          echo "${{ secrets.SSH_PUBLIC_KEY }}" > /home/runner/my_ssh_key.pub
 
       - name: Try all 3 Availability Domains
         id: create_vm
@@ -134,11 +150,10 @@ jobs:
             ${{ steps.create_vm.outputs.log_data }}
             ```
 
-      # ESTE ES EL NUEVO PASO QUE APAGA EL WORKFLOW AUTOMÁTICAMENTE
-      - name: Disable workflow on success
+      - name: Deshabilitar workflow al tener éxito
         if: steps.create_vm.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "✅ Desactivando el workflow para que no corra más..."
           gh workflow disable "${{ github.workflow }}"
+          echo "✅ Workflow deshabilitado automáticamente"
