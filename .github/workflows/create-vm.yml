@@ -2,8 +2,12 @@ name: Try to Create OCI VM
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "0 */6 * * *"   # Respaldo cada 6 h (por si el auto-relaunch falla)
   workflow_dispatch:
+
+concurrency:
+  group: oci-arm-hunter
+  cancel-in-progress: false   # No cancela el run activo si llega otro
 
 permissions:
   actions: write
@@ -15,9 +19,12 @@ env:
   SUPPRESS_LABEL_WARNING: "True"
 
 jobs:
-  build-and-deploy:
+  hunt:
     runs-on: ubuntu-latest
+    timeout-minutes: 355      # ~5h 55min — justo bajo el límite de 6 h de GitHub
+
     steps:
+      # ── 0. Verificar si la instancia ya existe ──────────────────────────────
       - name: Cache pip packages
         uses: actions/cache@v4
         with:
@@ -29,25 +36,21 @@ jobs:
 
       - name: Setup OCI CLI
         env:
-          OCI_USER: ${{ secrets.OCI_CLI_USER }}
-          OCI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_USER:        ${{ secrets.OCI_CLI_USER }}
+          OCI_TENANCY:     ${{ secrets.OCI_CLI_TENANCY }}
           OCI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
-          OCI_KEY: ${{ secrets.OCI_CLI_KEY_CONTENT }}
-          OCI_SSH: ${{ secrets.SSH_PUBLIC_KEY }}
+          OCI_KEY:         ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_SSH:         ${{ secrets.SSH_PUBLIC_KEY }}
         run: |
-          pip install oci-cli
+          pip install oci-cli --quiet
           mkdir -p ~/.oci
-
-          # Python escribe el config — strip() elimina cualquier newline oculto
           python3 << 'PYEOF'
           import os
-
           user        = os.environ['OCI_USER'].strip()
           tenancy     = os.environ['OCI_TENANCY'].strip()
           fingerprint = os.environ['OCI_FINGERPRINT'].strip()
           key         = os.environ['OCI_KEY'].strip()
           ssh         = os.environ['OCI_SSH'].strip()
-
           config = (
               "[DEFAULT]\n"
               f"user={user}\n"
@@ -56,77 +59,103 @@ jobs:
               "key_file=/home/runner/.oci/oci_api_key.pem\n"
               "region=us-ashburn-1\n"
           )
-
           with open(os.path.expanduser('~/.oci/config'), 'w') as f:
               f.write(config)
-
           with open(os.path.expanduser('~/.oci/oci_api_key.pem'), 'w') as f:
               f.write(key + '\n')
-
           with open('/home/runner/my_ssh_key.pub', 'w') as f:
               f.write(ssh + '\n')
-
-          # Verificación — muestra exactamente lo que se escribió
-          print("=== CONFIG (repr) ===")
+          print("=== CONFIG OK ===")
           print(repr(config))
-          print("=== PRIMERA LINEA LLAVE ===")
+          print("=== KEY PRIMERA LÍNEA ===")
           print(repr(key.split('\n')[0]))
           PYEOF
-
           chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
-
-          # Convertir PKCS#8 → RSA si es necesario
           openssl rsa \
             -in ~/.oci/oci_api_key.pem \
             -out ~/.oci/oci_api_key_rsa.pem 2>/dev/null \
             && mv ~/.oci/oci_api_key_rsa.pem ~/.oci/oci_api_key.pem \
             || echo "Ya en formato RSA"
           chmod 600 ~/.oci/oci_api_key.pem
-
-          echo "--- Llave tipo ---"
           head -1 ~/.oci/oci_api_key.pem
 
-      - name: Try all 3 Availability Domains
-        id: create_vm
-        continue-on-error: true
+      # ── 1. Verificar si arm-homelab ya existe ──────────────────────────────
+      - name: Check if instance already exists
+        id: check_existing
+        run: |
+          EXISTING=$(oci compute instance list \
+            --compartment-id "$COMPARTMENT_ID" \
+            --display-name "arm-homelab" \
+            --lifecycle-state RUNNING 2>/dev/null \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d.get('data',[])))") || EXISTING=0
+          echo "count=$EXISTING" >> $GITHUB_OUTPUT
+          if [ "$EXISTING" -gt "0" ]; then
+            echo "⚠️ arm-homelab ya existe y está RUNNING. Abortando."
+          fi
+
+      # ── 2. Bucle interno ~5.5 h ────────────────────────────────────────────
+      - name: Hunt loop (~5.5 h, every 5 min)
+        id: hunt_loop
+        if: steps.check_existing.outputs.count == '0'
         run: |
           ADS=(
             "tsuJ:US-ASHBURN-AD-1"
             "tsuJ:US-ASHBURN-AD-2"
             "tsuJ:US-ASHBURN-AD-3"
           )
-
-          FINAL_OUTPUT=""
           SUCCESS=false
+          CREATED_AD=""
+          INSTANCE_IP=""
 
-          for AD in "${ADS[@]}"; do
-            echo "⏳ Intentando: $AD"
-            OCI_OUTPUT=$(oci compute instance launch \
-              --compartment-id "$COMPARTMENT_ID" \
-              --availability-domain "$AD" \
-              --shape "VM.Standard.A1.Flex" \
-              --shape-config '{"ocpus":1,"memoryInGBs":6}' \
-              --subnet-id "$SUBNET_ID" \
-              --image-id "$IMAGE_ID" \
-              --ssh-authorized-keys-file "/home/runner/my_ssh_key.pub" \
-              --assign-public-ip true \
-              --display-name "arm-homelab" \
-              --boot-volume-size-in-gbs 50 2>&1 || true)
+          # 330 minutos / 5 min por ciclo = 66 iteraciones
+          for i in $(seq 1 66); do
+            echo "━━━ Ciclo $i/66 — $(date -u '+%H:%M UTC') ━━━"
 
-            FINAL_OUTPUT="$FINAL_OUTPUT\n[$AD]:\n$OCI_OUTPUT\n"
+            for AD in "${ADS[@]}"; do
+              echo "  ⏳ $AD"
+              OCI_OUTPUT=$(oci compute instance launch \
+                --compartment-id "$COMPARTMENT_ID" \
+                --availability-domain "$AD" \
+                --shape "VM.Standard.A1.Flex" \
+                --shape-config '{"ocpus":1,"memoryInGBs":6}' \
+                --subnet-id "$SUBNET_ID" \
+                --image-id "$IMAGE_ID" \
+                --ssh-authorized-keys-file "/home/runner/my_ssh_key.pub" \
+                --assign-public-ip true \
+                --display-name "arm-homelab" \
+                --boot-volume-size-in-gbs 50 2>&1 || true)
 
-            if echo "$OCI_OUTPUT" | grep -q '"lifecycle-state": "PROVISIONING"'; then
-              echo "✅ ¡Instancia creada en $AD!"
-              SUCCESS=true
-              break
-            else
-              echo "❌ Sin capacidad en $AD"
+              if echo "$OCI_OUTPUT" | grep -q '"lifecycle-state": "PROVISIONING"'; then
+                echo "  ✅ ¡CREADA en $AD!"
+                SUCCESS=true
+                CREATED_AD="$AD"
+                # Extraer IP pública
+                INSTANCE_IP=$(echo "$OCI_OUTPUT" \
+                  | python3 -c "
+          import sys, json
+          d = json.load(sys.stdin)
+          # La IP puede tardar; intentamos desde el JSON de creación
+          try:
+              vnics = d.get('data', {}).get('primary-public-ip', 'pendiente')
+              print(vnics)
+          except:
+              print('pendiente')
+          " 2>/dev/null || echo "pendiente")
+                break 2
+              else
+                echo "  ❌ Sin capacidad en $AD"
+              fi
+            done
+
+            if [ "$SUCCESS" = false ]; then
+              echo "  💤 Esperando 5 min..."
+              sleep 300
             fi
           done
 
-          echo "log_data<<EOF" >> $GITHUB_OUTPUT
-          echo -e "$FINAL_OUTPUT" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          echo "success=$SUCCESS"       >> $GITHUB_OUTPUT
+          echo "created_ad=$CREATED_AD" >> $GITHUB_OUTPUT
+          echo "instance_ip=$INSTANCE_IP" >> $GITHUB_OUTPUT
 
           if [ "$SUCCESS" = true ]; then
             exit 0
@@ -134,26 +163,39 @@ jobs:
             exit 1
           fi
 
-      - name: Send Discord Notification
-        if: always()
+      # ── 3. Discord SOLO en éxito ───────────────────────────────────────────
+      - name: Discord — Éxito 🎉
+        if: steps.hunt_loop.outputs.success == 'true'
         uses: sarisia/actions-status-discord@v1.15.4
         with:
           webhook: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          title: "OCI ARM Status: ${{ steps.create_vm.outcome }}"
-          status: ${{ steps.create_vm.outcome }}
-          color: ${{ steps.create_vm.outcome == 'success' && '0x28a745' || '0xdc3545' }}
+          title: "🎉 ¡Instancia ARM creada!"
+          status: success
+          color: 0x28a745
           description: |
-            Intento A1.Flex — Ashburn 3 ADs
-            **Status:** `${{ steps.create_vm.outcome }}`
-            **Log:**
-            ```
-            ${{ steps.create_vm.outputs.log_data }}
-            ```
+            **VM.Standard.A1.Flex** provisionada exitosamente.
+            **AD:** `${{ steps.hunt_loop.outputs.created_ad }}`
+            **IP:** `${{ steps.hunt_loop.outputs.instance_ip }}`
+            **SSH:** `ssh -i ~/.ssh/oracle_key ubuntu@${{ steps.hunt_loop.outputs.instance_ip }}`
+            El workflow se ha deshabilitado automáticamente. ✅
 
+      # ── 4. Deshabilitar en éxito ───────────────────────────────────────────
       - name: Deshabilitar workflow al tener éxito
-        if: steps.create_vm.outcome == 'success'
+        if: steps.hunt_loop.outputs.success == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh workflow disable "${{ github.workflow }}"
-          echo "✅ Workflow deshabilitado automáticamente"
+          echo "✅ Workflow deshabilitado — no creará más instancias"
+
+      # ── 5. Auto-relaunch si no tuvo éxito (para sustituir el cron) ─────────
+      - name: Auto-relaunch para siguiente bloque
+        if: steps.hunt_loop.outputs.success != 'true' && steps.check_existing.outputs.count == '0'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "🔄 Relanzando workflow para el siguiente bloque de 5.5 h..."
+          gh workflow run "${{ github.workflow }}" \
+            --repo "${{ github.repository }}" \
+            --ref "${{ github.ref_name }}"
+          echo "✅ Siguiente run encolado"
