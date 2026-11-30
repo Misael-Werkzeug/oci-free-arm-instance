@@ -5,6 +5,10 @@ on:
     - cron: "*/10 * * * *"
   workflow_dispatch:
 
+# Permiso para que el script pueda apagarse a sí mismo
+permissions:
+  actions: write
+
 env:
   COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
   IMAGE_ID: ${{ secrets.IMAGE_ID }}
@@ -45,7 +49,7 @@ jobs:
             || echo "Ya en formato RSA"
           chmod 600 ~/.oci/oci_api_key.pem
 
-          # Limpiar posibles newlines en secrets
+          # Limpiar posibles newlines en secrets (Solución al error del Fingerprint)
           USER=$(echo "${{ secrets.OCI_CLI_USER }}" | tr -d '[:space:]')
           TENANCY=$(echo "${{ secrets.OCI_CLI_TENANCY }}" | tr -d '[:space:]')
           FINGERPRINT=$(echo "${{ secrets.OCI_CLI_FINGERPRINT }}" | tr -d '[:space:]')
@@ -129,3 +133,12 @@ jobs:
             ```
             ${{ steps.create_vm.outputs.log_data }}
             ```
+
+      # ESTE ES EL NUEVO PASO QUE APAGA EL WORKFLOW AUTOMÁTICAMENTE
+      - name: Disable workflow on success
+        if: steps.create_vm.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "✅ Desactivando el workflow para que no corra más..."
+          gh workflow disable "${{ github.workflow }}"
